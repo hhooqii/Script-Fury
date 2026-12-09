@@ -1,0 +1,10 @@
+# Binarios compilados
+game2
+juego
+ctm
+*.o
+
+# Archivos temporales de editores
+*.swp
+*.swo
+*~
