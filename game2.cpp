@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include <math.h>
 #include <stdarg.h>
+#include <time.h>
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_image.h>
 
@@ -49,6 +50,10 @@
 #define OFFSET_X 50
 #define OFFSET_Y 50
 #define FX_FRAMES 7                // cuántos frames dura la línea de un ataque (~0.2 s)
+
+#define ALEATORIO_PROB_ESQUELETO 40    // % de esqueletos; el resto son slimes
+#define ALEATORIO_DISTANCIA_EXTRA 2    // nacen a (visión + esto) casillas de los héroes, para no empezar en alerta
+#define ALEATORIO_TOPE_DENSIDAD 4      // máximo número de monstruos por casilla
 
 // Pantallas
 #define PANTALLA_MENU 0
@@ -956,6 +961,94 @@ int inicializar_sdl(DatosJuego *juego) {
 // ---------------------------------------------------------------------------
 // Configuración
 // ---------------------------------------------------------------------------
+// Generador de números aleatorios propio (xorshift32): no toca el rand() global y, con la misma
+// semilla, siempre da el mismo mapa
+static unsigned int rng_siguiente(unsigned int *estado) {
+    unsigned int x = *estado;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *estado = x;
+    return x;
+}
+
+static int rng_rango(unsigned int *estado, int min, int max) {
+    return min + (int)(rng_siguiente(estado) % (unsigned int)(max - min + 1));
+}
+
+// Reparte los monstruos por el mapa con tipo y estadísticas al azar.
+// 'ocupada' trae marcadas las casillas de los héroes; no se modifica (la validación general de
+// leer_configuracion marca después las de los monstruos).
+static void generar_monstruos_aleatorios(DatosJuego *juego, const int *ocupada, unsigned int semilla) {
+    unsigned int rng = semilla ? semilla : 1;
+    for (int i = 0; i < 4; i++) rng_siguiente(&rng);   // semillas parecidas dan primeros números parecidos
+
+    int w = juego->grid_width;
+    int h = juego->grid_height;
+
+    // Copia propia para que los monstruos tampoco queden unos sobre otros
+    int *usada = (int*)malloc(w * h * sizeof(int));
+    if (usada == NULL) {
+        fprintf(stderr, "Error al asignar memoria para generar los monstruos\n");
+        exit(EXIT_FAILURE);
+    }
+    memcpy(usada, ocupada, w * h * sizeof(int));
+
+    for (int i = 0; i < juego->monster_count; i++) {
+        Monstruo *m = &juego->monstruos[i];
+
+        if ((int)(rng_siguiente(&rng) % 100) < ALEATORIO_PROB_ESQUELETO) {
+            // Esqueleto: frágil, pega más fuerte, ve más lejos y ataca desde 2 casillas
+            m->tipo = TIPO_ESQUELETO;
+            m->hp = rng_rango(&rng, 20, 40);
+            m->attack_damage = rng_rango(&rng, 8, 14);
+            m->vision_range = rng_rango(&rng, 4, 6);
+            m->attack_range = 2;
+        } else {
+            // Slime: aguanta más, pega más suave y ataca cuerpo a cuerpo
+            m->tipo = TIPO_SLIME;
+            m->hp = rng_rango(&rng, 30, 60);
+            m->attack_damage = rng_rango(&rng, 5, 10);
+            m->vision_range = rng_rango(&rng, 3, 4);
+            m->attack_range = 1;
+        }
+        m->max_hp = m->hp;
+
+        // Casilla libre y lejos de los héroes; si cuesta encontrarla, se pide menos distancia
+        int dist_min = m->vision_range + ALEATORIO_DISTANCIA_EXTRA;
+        int x = 0, y = 0;
+        int encontrada = 0;
+        for (int intento = 0; !encontrada; intento++) {
+            if (intento > 20000) {
+                fprintf(stderr, "No hay casillas libres para colocar el monstruo %d\n", m->id);
+                exit(EXIT_FAILURE);
+            }
+            if (intento > 0 && intento % 100 == 0 && dist_min > 0) dist_min--;
+
+            x = rng_rango(&rng, 0, w - 1);
+            y = rng_rango(&rng, 0, h - 1);
+            if (usada[get_grid_index(x, y, w)]) continue;
+
+            encontrada = 1;
+            for (int j = 0; j < juego->hero_count; j++) {
+                Heroe *hr = &juego->heroes[j];
+                if (calcular_distancia_manhattan(x, y, hr->start_coords.x, hr->start_coords.y) < dist_min) {
+                    encontrada = 0;
+                    break;
+                }
+            }
+        }
+
+        usada[get_grid_index(x, y, w)] = 1;
+        m->start_coords.x = x;
+        m->start_coords.y = y;
+        m->current_x = x;
+        m->current_y = y;
+    }
+
+    free(usada);
+}
+
 
 void leer_configuracion(const char *nombre_archivo, DatosJuego *juego) {
     FILE *archivo = fopen(nombre_archivo, "r");
@@ -977,6 +1070,12 @@ void leer_configuracion(const char *nombre_archivo, DatosJuego *juego) {
     int heroes_capacity = 0;
     int monsters_capacity = 0;
 
+    int aleatorios = 0;            // MONSTER_RANDOM: cuántos monstruos generar al azar
+    unsigned int semilla = 0;      // SEED: para repetir el mismo mapa
+    int hay_semilla = 0;
+    int ancho_grid = 0, alto_grid = 0;
+    static unsigned int contador_partidas = 0;
+
     while (fgets(linea, sizeof(linea), archivo)) {
         if (linea[0] == '\n' || linea[0] == '#') continue;
 
@@ -989,9 +1088,36 @@ void leer_configuracion(const char *nombre_archivo, DatosJuego *juego) {
         else if (strncmp(linea, "MONSTER_COUNT", 13) == 0) {
             sscanf(linea, "MONSTER_COUNT %d", &juego->monster_count);
         }
+        else if (strncmp(linea, "MONSTER_RANDOM", 14) == 0) {
+            sscanf(linea, "MONSTER_RANDOM %d", &aleatorios);
+        }
+        else if (strncmp(linea, "SEED", 4) == 0) {
+            if (sscanf(linea, "SEED %u", &semilla) == 1) hay_semilla = 1;
+        }
+        else if (strncmp(linea, "GRID_SIZE", 9) == 0) {
+            sscanf(linea, "GRID_SIZE %d %d", &ancho_grid, &alto_grid);
+        }
+    }
+
+    // Con MONSTER_RANDOM se ignoran los MONSTER_n_* del archivo: todos los monstruos se generan al azar
+    if (aleatorios > 0) {
+        if (ancho_grid > 0 && alto_grid > 0) {
+            int tope = ancho_grid * alto_grid / ALEATORIO_TOPE_DENSIDAD;
+            if (tope < 1) tope = 1;
+            if (aleatorios > tope) {
+                fprintf(stderr, "Aviso: MONSTER_RANDOM %d es demasiado para un mapa de %dx%d; se usan %d\n",
+                        aleatorios, ancho_grid, alto_grid, tope);
+                aleatorios = tope;
+            }
+        }
+        juego->monster_count = aleatorios;
+        if (!hay_semilla) {
+            semilla = (unsigned int)time(NULL) * 2654435761u + 97u * (contador_partidas++);
+        }
     }
 
     heroes_capacity = juego->hero_count;
+
     monsters_capacity = juego->monster_count;
 
     if (heroes_capacity > 0) {
@@ -1185,6 +1311,13 @@ void leer_configuracion(const char *nombre_archivo, DatosJuego *juego) {
         }
         ocupada[idx] = 1;
     }
+
+    if (aleatorios > 0) {
+        generar_monstruos_aleatorios(juego, ocupada, semilla);
+        printf("Monstruos aleatorios: %d (semilla %u; para repetir este mapa agrega SEED %u al config)\n",
+               aleatorios, semilla, semilla);
+    }
+
     for (int i = 0; i < juego->monster_count; i++) {
         Monstruo *m = &juego->monstruos[i];
         if (!coords_validas(m->current_x, m->current_y, juego->grid_width, juego->grid_height)) {
@@ -1859,12 +1992,7 @@ void liberar_juego(DatosJuego *juego) {
         juego->heroe_texture = NULL;
     }
 
-    if (juego->renderer) {
-        SDL_DestroyRenderer(juego->renderer);
-        juego->renderer = NULL;
-    }
-
-        if (juego->slime_texture) {
+    if (juego->slime_texture) {
         SDL_DestroyTexture(juego->slime_texture);
         juego->slime_texture = NULL;
     }
@@ -1872,6 +2000,11 @@ void liberar_juego(DatosJuego *juego) {
     if (juego->esqueleto_texture) {
         SDL_DestroyTexture(juego->esqueleto_texture);
         juego->esqueleto_texture = NULL;
+    }
+
+    if (juego->renderer) {
+        SDL_DestroyRenderer(juego->renderer);
+        juego->renderer = NULL;
     }
 
     if (juego->window) {

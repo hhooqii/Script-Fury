@@ -1,0 +1,12 @@
+# Mapa con monstruos generados al azar.
+# MONSTER_RANDOM n: n monstruos con tipo, vida, daño y posición al azar (se ignoran los MONSTER_n_*)
+# SEED n (opcional): repite exactamente el mismo mapa; sin esta línea cambia en cada partida
+GRID_SIZE 20 12
+
+HERO_1_HP 100
+HERO_1_ATTACK_DAMAGE 30
+HERO_1_ATTACK_RANGE 2
+HERO_1_START 2 6
+HERO_1_PATH (3,6) (4,6) (5,6) (6,6) (7,6) (8,6) (9,6) (10,6)
+
+MONSTER_RANDOM 8

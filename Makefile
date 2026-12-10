@@ -17,7 +17,10 @@ run-grande: game2
 run-demo: game2
 	./game2 config.txt --demo
 
+run-aleatorio: game2
+	./game2 aleatorio.txt
+
 clean:
 	rm -f game2
 
-.PHONY: all run run-grande run-demo clean
+.PHONY: all run run-grande run-demo run-aleatorio clean
