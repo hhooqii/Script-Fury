@@ -58,6 +58,45 @@
 // Pantallas
 #define PANTALLA_MENU 0
 #define PANTALLA_JUEGO 1
+#define PANTALLA_MODOS 2
+
+// Modos de juego (se eligen después de JUGAR)
+#define MODO_CONFIG -1     // sin modo: los monstruos salen del archivo de configuración (--auto y --demo)
+#define MODO_FACIL 0
+#define MODO_MEDIO 1
+#define MODO_DIFICIL 2
+#define MODO_INFINITO 3
+#define NUM_MODOS 4
+
+// Modo infinito: oleadas de monstruos que no terminan nunca
+#define POOL_INFINITO 32       // espacios de monstruos que se reutilizan oleada tras oleada
+#define OLEADA_BASE 3          // monstruos de la primera oleada
+#define OLEADA_CRECE 2         // cuántos más trae cada oleada nueva
+#define OLEADA_MAX 16          // tope de monstruos por oleada
+#define OLEADA_CURA 25         // vida que recupera el héroe al empezar cada oleada nueva
+#define OLEADA_DISTANCIA 8     // los monstruos aparecen al menos a tantas casillas del héroe
+
+// Puntaje
+#define PUNTOS_SLIME 100
+#define PUNTOS_ESQUELETO 150
+#define BONUS_POR_VIDA 5       // al ganar: puntos por cada punto de vida que le quede al héroe
+#define ARCHIVO_RECORDS "records.txt"
+
+typedef struct {
+    const char *nombre;
+    const char *detalle;
+    int monstruos;       // 0 = infinitos (oleadas)
+    int pct_vida;        // vida de los monstruos respecto a la normal
+    int pct_dano;        // daño de los monstruos respecto al normal
+    int mult_puntos;     // multiplicador de los puntos por monstruo
+} ConfigModo;
+
+static const ConfigModo MODOS[NUM_MODOS] = {
+    {"FACIL",    "TUTORIAL - 3 MONSTRUOS", 3,  70,  60, 1},
+    {"MEDIO",    "8 MONSTRUOS",            8,  100, 100, 2},
+    {"DIFICIL",  "16 MONSTRUOS",           16, 120, 110, 3},
+    {"INFINITO", "OLEADAS SIN FIN",        0,  100, 100, 2},
+};
 
 typedef struct {
     int x;
@@ -100,6 +139,9 @@ typedef struct {
     int estado;
     int is_alive;
     int tipo;
+    int puntos;                    // puntos que da al morir
+    int hilo_activo;               // 1 si tiene un hilo creado que aún no se une (lo toca solo el hilo principal)
+    int terminado;                 // el hilo lo pone en 1 justo antes de terminar
     int fx_frames, fx_x, fx_y;     // efecto visual del último ataque
     pthread_t thread;
     pthread_mutex_t mutex;
@@ -120,8 +162,18 @@ typedef struct {
     int monstruos_creados;
     int detener;                   // 1 = los hilos deben terminar lo antes posible
     int resultado;                 // EN_CURSO / VICTORIA / DERROTA / HEROES_LLEGARON
-    int modo_demo;     
-    int pantalla;            // 1 = todos los héroes siguen su camino solos (sin jugador)
+    int modo_demo;                 // 1 = todos los héroes siguen su camino solos (sin jugador)
+    int pantalla;                  // PANTALLA_MENU, PANTALLA_MODOS o PANTALLA_JUEGO
+    int modo;                      // MODO_*
+    int seleccion_modo;            // opción resaltada en la pantalla de modos
+    int puntaje;                   // puntos por monstruos derrotados (lo actualizan varios hilos)
+    int bajas;                     // monstruos derrotados por el jugador
+    int bonus;                     // puntos extra por la vida que queda (solo al ganar)
+    int oleada;                    // modo infinito: número de la oleada actual
+    int por_aparecer;              // modo infinito: monstruos de la oleada que faltan por salir
+    unsigned int rng_estado;       // generador de números aleatorios de la partida
+    int records[NUM_MODOS];        // mejor puntaje de cada modo
+    int nuevo_record;              // 1 si esta partida batió el récord de su modo
     Uint32 ticks_inicio;
     Uint32 ticks_fin;
 
@@ -235,6 +287,9 @@ void inicializar_monstruo(Monstruo *m, int id) {
     m->estado = PASIVO;
     m->is_alive = 1;
     m->tipo = (id % 2 == 1) ? TIPO_SLIME : TIPO_ESQUELETO;
+    m->puntos = (m->tipo == TIPO_SLIME) ? PUNTOS_SLIME : PUNTOS_ESQUELETO;
+    m->hilo_activo = 0;
+    m->terminado = 0;
     m->fx_frames = 0;
     m->fx_x = 0;
     m->fx_y = 0;
@@ -718,13 +773,28 @@ void dibujar_hud(DatosJuego *juego) {
         dibujar_texto(r, bx + bw + 14, 14, 2, 230, 230, 240, texto);
     }
 
-    snprintf(texto, sizeof(texto), "MONSTRUOS: %d/%d",
-             contar_monstruos_vivos(juego), juego->monster_count);
-    dibujar_texto(r, 640, 14, 2, 255, 120, 120, texto);
+    if (juego->modo == MODO_INFINITO) {
+        snprintf(texto, sizeof(texto), "OLEADA: %d  VIVOS: %d", juego->oleada, contar_monstruos_vivos(juego));
+    } else {
+        snprintf(texto, sizeof(texto), "MONSTRUOS: %d/%d",
+                 contar_monstruos_vivos(juego), juego->monster_count);
+    }
+    dibujar_texto(r, 500, 14, 2, 255, 120, 120, texto);
+
+    if (!juego->modo_demo) {
+        snprintf(texto, sizeof(texto), "PUNTOS: %d", __atomic_load_n(&juego->puntaje, __ATOMIC_RELAXED));
+        dibujar_texto(r, 760, 14, 2, 255, 200, 70, texto);
+    }
 
     Uint32 fin = (juego->resultado == EN_CURSO) ? SDL_GetTicks() : juego->ticks_fin;
     snprintf(texto, sizeof(texto), "TIEMPO: %u", (unsigned)((fin - juego->ticks_inicio) / 1000));
-    dibujar_texto(r, 960, 14, 2, 200, 200, 210, texto);
+    dibujar_texto(r, 980, 14, 2, 200, 200, 210, texto);
+
+    // El modo fácil es el tutorial: una línea de ayuda extra
+    if (juego->modo == MODO_FACIL && juego->resultado == EN_CURSO) {
+        dibujar_texto(r, OFFSET_X, WINDOW_HEIGHT - 58, 2, 255, 220, 120,
+                      "TUTORIAL: ACERCATE A UN MONSTRUO Y ATACA CON ESPACIO. EL AREA AMARILLA ES TU ALCANCE");
+    }
 
     const char *ayuda = juego->modo_demo
         ? "MODO DEMO   ESC: SALIR"
@@ -747,26 +817,71 @@ void dibujar_pantalla_final(DatosJuego *juego) {
         titulo = "VICTORIA";
         cr = 70; cg = 220; cb = 100;
     } else if (juego->resultado == DERROTA) {
-        titulo = "DERROTA";
+        titulo = (juego->modo == MODO_INFINITO) ? "FIN DEL JUEGO" : "DERROTA";
         cr = 230; cg = 60; cb = 60;
     } else {
         titulo = "HEROES A SALVO";
         cr = 230; cg = 200; cb = 60;
     }
-    dibujar_texto_centrado(r, 280, 10, cr, cg, cb, titulo);
+    dibujar_texto_centrado(r, 170, 10, cr, cg, cb, titulo);
 
     char texto[64];
-    int total = juego->monster_count;
-    int derrotados = total - contar_monstruos_vivos(juego);
-    snprintf(texto, sizeof(texto), "MONSTRUOS DERROTADOS: %d/%d", derrotados, total);
-    dibujar_texto_centrado(r, 400, 3, 230, 230, 240, texto);
+    int y = 290;
+
+    if (juego->modo >= 0) {
+        snprintf(texto, sizeof(texto), "MODO: %s", MODOS[juego->modo].nombre);
+        dibujar_texto_centrado(r, y, 3, 255, 170, 50, texto);
+        y += 38;
+    }
+
+    if (juego->modo == MODO_INFINITO) {
+        snprintf(texto, sizeof(texto), "OLEADA ALCANZADA: %d", juego->oleada);
+        dibujar_texto_centrado(r, y, 3, 230, 230, 240, texto);
+        y += 38;
+    }
+
+    int derrotados = juego->modo >= 0 ? juego->bajas
+                                      : juego->monster_count - contar_monstruos_vivos(juego);
+    if (juego->modo >= 0 && juego->modo != MODO_INFINITO) {
+        snprintf(texto, sizeof(texto), "MONSTRUOS DERROTADOS: %d/%d", derrotados, juego->monster_count);
+    } else {
+        snprintf(texto, sizeof(texto), "MONSTRUOS DERROTADOS: %d", derrotados);
+    }
+    dibujar_texto_centrado(r, y, 3, 230, 230, 240, texto);
+    y += 38;
+
+    if (!juego->modo_demo) {
+        snprintf(texto, sizeof(texto), "PUNTOS: %d", juego->puntaje);
+        dibujar_texto_centrado(r, y, 3, 230, 230, 240, texto);
+        y += 38;
+
+        if (juego->bonus > 0) {
+            snprintf(texto, sizeof(texto), "BONUS POR VIDA: +%d", juego->bonus);
+            dibujar_texto_centrado(r, y, 3, 120, 220, 140, texto);
+            y += 38;
+        }
+
+        snprintf(texto, sizeof(texto), "TOTAL: %d", juego->puntaje + juego->bonus);
+        dibujar_texto_centrado(r, y, 5, 255, 200, 70, texto);
+        y += 56;
+
+        if (juego->modo >= 0) {
+            if (juego->nuevo_record) {
+                dibujar_texto_centrado(r, y, 3, 255, 120, 220, "NUEVO RECORD!");
+            } else {
+                snprintf(texto, sizeof(texto), "RECORD: %d", juego->records[juego->modo]);
+                dibujar_texto_centrado(r, y, 3, 180, 180, 195, texto);
+            }
+            y += 38;
+        }
+    }
 
     snprintf(texto, sizeof(texto), "TIEMPO: %u S", (unsigned)((juego->ticks_fin - juego->ticks_inicio) / 1000));
-    dibujar_texto_centrado(r, 440, 3, 230, 230, 240, texto);
+    dibujar_texto_centrado(r, y, 3, 180, 180, 195, texto);
 
-    dibujar_texto_centrado(r, 520, 3, 180, 180, 195, "R: JUGAR DE NUEVO");
-    dibujar_texto_centrado(r, 560, 3, 180, 180, 195, "M: MENU");
-    dibujar_texto_centrado(r, 600, 3, 180, 180, 195, "ESC: SALIR");
+    dibujar_texto_centrado(r, 640, 3, 180, 180, 195, "R: JUGAR DE NUEVO");
+    dibujar_texto_centrado(r, 676, 3, 180, 180, 195, "M: MENU");
+    dibujar_texto_centrado(r, 712, 3, 180, 180, 195, "ESC: SALIR");
 }
 
 // Rectángulo del botón JUGAR (lo usan tanto el dibujo como el clic del mouse)
@@ -777,6 +892,54 @@ static SDL_Rect rect_boton_jugar(void) {
 
 static int punto_en_rect(const SDL_Rect *r, int x, int y) {
     return x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h;
+}
+
+// Rectángulo de cada opción de la pantalla de modos (lo usan el dibujo y el mouse)
+static SDL_Rect rect_modo(int i) {
+    SDL_Rect r = {(WINDOW_WIDTH - 700) / 2, 190 + i * 120, 700, 100};
+    return r;
+}
+
+void dibujar_modos(DatosJuego *juego) {
+    SDL_Renderer *r = juego->renderer;
+
+    SDL_SetRenderDrawColor(r, 14, 14, 24, 255);
+    SDL_RenderClear(r);
+
+    dibujar_texto_centrado(r, 70, 8, 255, 170, 50, "ELIGE EL MODO");
+
+    for (int i = 0; i < NUM_MODOS; i++) {
+        SDL_Rect caja = rect_modo(i);
+        int elegido = (i == juego->seleccion_modo);
+
+        if (elegido) SDL_SetRenderDrawColor(r, 34, 72, 46, 255);
+        else SDL_SetRenderDrawColor(r, 26, 26, 42, 255);
+        SDL_RenderFillRect(r, &caja);
+
+        if (elegido) SDL_SetRenderDrawColor(r, 110, 220, 130, 255);
+        else SDL_SetRenderDrawColor(r, 70, 70, 95, 255);
+        SDL_RenderDrawRect(r, &caja);
+        if (elegido) {
+            SDL_Rect borde2 = {caja.x + 1, caja.y + 1, caja.w - 2, caja.h - 2};
+            SDL_RenderDrawRect(r, &borde2);
+        }
+
+        Uint8 base = elegido ? 235 : 150;
+        dibujar_texto(r, caja.x + 30, caja.y + 18, 5, base, base, base, MODOS[i].nombre);
+        dibujar_texto(r, caja.x + 30, caja.y + 68, 2, elegido ? 200 : 110, elegido ? 200 : 110,
+                      elegido ? 215 : 125, MODOS[i].detalle);
+
+        char texto[32];
+        snprintf(texto, sizeof(texto), "RECORD: %d", juego->records[i]);
+        dibujar_texto(r, caja.x + caja.w - 30 - ancho_texto(texto, 2), caja.y + 22, 2,
+                      255, 200, 70, texto);
+        snprintf(texto, sizeof(texto), "PUNTOS X%d", MODOS[i].mult_puntos);
+        dibujar_texto(r, caja.x + caja.w - 30 - ancho_texto(texto, 2), caja.y + 66, 2,
+                      elegido ? 200 : 110, elegido ? 200 : 110, elegido ? 215 : 125, texto);
+    }
+
+    dibujar_texto_centrado(r, WINDOW_HEIGHT - 50, 2, 140, 140, 155,
+                           "ARRIBA/ABAJO: ELEGIR    ENTER O CLIC: JUGAR    ESC: VOLVER");
 }
 
 void dibujar_menu(DatosJuego *juego) {
@@ -837,6 +1000,13 @@ void renderizar_juego(DatosJuego *juego) {
 
     if (juego->pantalla == PANTALLA_MENU) {
         dibujar_menu(juego);
+        SDL_RenderPresent(juego->renderer);
+        pthread_mutex_unlock(&juego->render_mutex);
+        return;
+    }
+
+    if (juego->pantalla == PANTALLA_MODOS) {
+        dibujar_modos(juego);
         SDL_RenderPresent(juego->renderer);
         pthread_mutex_unlock(&juego->render_mutex);
         return;
@@ -976,12 +1146,48 @@ static int rng_rango(unsigned int *estado, int min, int max) {
     return min + (int)(rng_siguiente(estado) % (unsigned int)(max - min + 1));
 }
 
-// Reparte los monstruos por el mapa con tipo y estadísticas al azar.
+// Sortea el tipo y las estadísticas de un monstruo. pct_vida y pct_dano escalan sus estadísticas
+// según el modo o la oleada, y pct_puntos los puntos que da (100 = normales).
+static void sortear_monstruo(Monstruo *m, unsigned int *rng, int pct_vida, int pct_dano, int pct_puntos) {
+    int hp, dano;
+
+    if ((int)(rng_siguiente(rng) % 100) < ALEATORIO_PROB_ESQUELETO) {
+        // Esqueleto: frágil, pega más fuerte, ve más lejos y ataca desde 2 casillas
+        m->tipo = TIPO_ESQUELETO;
+        hp = rng_rango(rng, 20, 40);
+        dano = rng_rango(rng, 8, 14);
+        m->vision_range = rng_rango(rng, 4, 6);
+        m->attack_range = 2;
+        m->puntos = PUNTOS_ESQUELETO * pct_puntos / 100;
+    } else {
+        // Slime: aguanta más, pega más suave y ataca cuerpo a cuerpo
+        m->tipo = TIPO_SLIME;
+        hp = rng_rango(rng, 30, 60);
+        dano = rng_rango(rng, 5, 10);
+        m->vision_range = rng_rango(rng, 3, 4);
+        m->attack_range = 1;
+        m->puntos = PUNTOS_SLIME * pct_puntos / 100;
+    }
+
+    m->hp = hp * pct_vida / 100;
+    if (m->hp < 1) m->hp = 1;
+    m->max_hp = m->hp;
+    m->attack_damage = dano * pct_dano / 100;
+    if (m->attack_damage < 1) m->attack_damage = 1;
+}
+
+// Reparte los monstruos por el mapa con tipo y estadísticas al azar (según el modo elegido).
 // 'ocupada' trae marcadas las casillas de los héroes; no se modifica (la validación general de
 // leer_configuracion marca después las de los monstruos).
-static void generar_monstruos_aleatorios(DatosJuego *juego, const int *ocupada, unsigned int semilla) {
-    unsigned int rng = semilla ? semilla : 1;
-    for (int i = 0; i < 4; i++) rng_siguiente(&rng);   // semillas parecidas dan primeros números parecidos
+static void generar_monstruos_aleatorios(DatosJuego *juego, const int *ocupada) {
+    unsigned int *rng = &juego->rng_estado;
+
+    int pct_vida = 100, pct_dano = 100, pct_puntos = 100;
+    if (juego->modo >= 0) {
+        pct_vida = MODOS[juego->modo].pct_vida;
+        pct_dano = MODOS[juego->modo].pct_dano;
+        pct_puntos = MODOS[juego->modo].mult_puntos * 100;
+    }
 
     int w = juego->grid_width;
     int h = juego->grid_height;
@@ -996,23 +1202,7 @@ static void generar_monstruos_aleatorios(DatosJuego *juego, const int *ocupada, 
 
     for (int i = 0; i < juego->monster_count; i++) {
         Monstruo *m = &juego->monstruos[i];
-
-        if ((int)(rng_siguiente(&rng) % 100) < ALEATORIO_PROB_ESQUELETO) {
-            // Esqueleto: frágil, pega más fuerte, ve más lejos y ataca desde 2 casillas
-            m->tipo = TIPO_ESQUELETO;
-            m->hp = rng_rango(&rng, 20, 40);
-            m->attack_damage = rng_rango(&rng, 8, 14);
-            m->vision_range = rng_rango(&rng, 4, 6);
-            m->attack_range = 2;
-        } else {
-            // Slime: aguanta más, pega más suave y ataca cuerpo a cuerpo
-            m->tipo = TIPO_SLIME;
-            m->hp = rng_rango(&rng, 30, 60);
-            m->attack_damage = rng_rango(&rng, 5, 10);
-            m->vision_range = rng_rango(&rng, 3, 4);
-            m->attack_range = 1;
-        }
-        m->max_hp = m->hp;
+        sortear_monstruo(m, rng, pct_vida, pct_dano, pct_puntos);
 
         // Casilla libre y lejos de los héroes; si cuesta encontrarla, se pide menos distancia
         int dist_min = m->vision_range + ALEATORIO_DISTANCIA_EXTRA;
@@ -1025,8 +1215,8 @@ static void generar_monstruos_aleatorios(DatosJuego *juego, const int *ocupada, 
             }
             if (intento > 0 && intento % 100 == 0 && dist_min > 0) dist_min--;
 
-            x = rng_rango(&rng, 0, w - 1);
-            y = rng_rango(&rng, 0, h - 1);
+            x = rng_rango(rng, 0, w - 1);
+            y = rng_rango(rng, 0, h - 1);
             if (usada[get_grid_index(x, y, w)]) continue;
 
             encontrada = 1;
@@ -1099,22 +1289,35 @@ void leer_configuracion(const char *nombre_archivo, DatosJuego *juego) {
         }
     }
 
-    // Con MONSTER_RANDOM se ignoran los MONSTER_n_* del archivo: todos los monstruos se generan al azar
+    // Con un modo elegido en el menú, la cantidad de monstruos la manda el modo y no el archivo
+    int infinito = (juego->modo == MODO_INFINITO);
+    if (juego->modo >= 0) {
+        aleatorios = infinito ? 0 : MODOS[juego->modo].monstruos;
+    }
+
+    // Con MONSTER_RANDOM (o con un modo) se ignoran los MONSTER_n_* del archivo: todos los monstruos
+    // se generan al azar
     if (aleatorios > 0) {
         if (ancho_grid > 0 && alto_grid > 0) {
             int tope = ancho_grid * alto_grid / ALEATORIO_TOPE_DENSIDAD;
             if (tope < 1) tope = 1;
             if (aleatorios > tope) {
-                fprintf(stderr, "Aviso: MONSTER_RANDOM %d es demasiado para un mapa de %dx%d; se usan %d\n",
+                fprintf(stderr, "Aviso: %d monstruos son demasiados para un mapa de %dx%d; se usan %d\n",
                         aleatorios, ancho_grid, alto_grid, tope);
                 aleatorios = tope;
             }
         }
         juego->monster_count = aleatorios;
-        if (!hay_semilla) {
-            semilla = (unsigned int)time(NULL) * 2654435761u + 97u * (contador_partidas++);
-        }
     }
+    // Modo infinito: un grupo fijo de espacios que se reutilizan oleada tras oleada
+    if (infinito) {
+        juego->monster_count = POOL_INFINITO;
+    }
+    if ((aleatorios > 0 || infinito) && !hay_semilla) {
+        semilla = (unsigned int)time(NULL) * 2654435761u + 97u * (contador_partidas++);
+    }
+    juego->rng_estado = semilla ? semilla : 1;
+    for (int i = 0; i < 4; i++) rng_siguiente(&juego->rng_estado);   // semillas parecidas dan primeros números parecidos
 
     heroes_capacity = juego->hero_count;
 
@@ -1287,6 +1490,16 @@ void leer_configuracion(const char *nombre_archivo, DatosJuego *juego) {
         exit(EXIT_FAILURE);
     }
 
+    // Modo infinito: todos los espacios parten vacíos; las oleadas los van llenando
+    if (infinito) {
+        for (int i = 0; i < juego->monster_count; i++) {
+            Monstruo *m = &juego->monstruos[i];
+            m->is_alive = 0;
+            m->estado = MUERTO;
+            m->hp = 0;
+        }
+    }
+
     int grid_size = juego->grid_width * juego->grid_height;
 
     // Validar que todas las entidades partan dentro del grid y en casillas distintas
@@ -1313,12 +1526,13 @@ void leer_configuracion(const char *nombre_archivo, DatosJuego *juego) {
     }
 
     if (aleatorios > 0) {
-        generar_monstruos_aleatorios(juego, ocupada, semilla);
+        generar_monstruos_aleatorios(juego, ocupada);
         printf("Monstruos aleatorios: %d (semilla %u; para repetir este mapa agrega SEED %u al config)\n",
                aleatorios, semilla, semilla);
     }
 
-    for (int i = 0; i < juego->monster_count; i++) {
+    // En modo infinito los espacios están vacíos y no hay nada que validar
+    for (int i = 0; !infinito && i < juego->monster_count; i++) {
         Monstruo *m = &juego->monstruos[i];
         if (!coords_validas(m->current_x, m->current_y, juego->grid_width, juego->grid_height)) {
             fprintf(stderr, "Configuración inválida: MONSTRUO %d parte fuera del grid (%d, %d)\n",
@@ -1571,6 +1785,7 @@ static int jugador_atacar(DatosJuego *juego, Heroe *heroe) {
     int murio = 0;
     int mx = m->current_x;
     int my = m->current_y;
+    int puntos = m->puntos;
     if (m->hp <= 0) {
         m->hp = 0;
         m->is_alive = 0;
@@ -1578,6 +1793,12 @@ static int jugador_atacar(DatosJuego *juego, Heroe *heroe) {
         murio = 1;
     }
     pthread_mutex_unlock(&m->mutex);
+
+    if (murio) {
+        // Los puntos se suman con operaciones atómicas porque los lee el hilo principal (HUD)
+        __atomic_add_fetch(&juego->puntaje, puntos, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&juego->bajas, 1, __ATOMIC_RELAXED);
+    }
 
     fx_heroe(heroe, mx, my);
     print_safe(&juego->print_mutex,
@@ -1839,7 +2060,124 @@ limpiar:
         pthread_mutex_unlock(&juego->grid_mutexes[final_idx]);
     }
 
+    // Lo último que hace el hilo: avisar que terminó (así el hilo principal puede unirlo sin esperar)
+    escribir_flag(&monstruo->terminado, 1);
     return NULL;
+}
+
+// ---------------------------------------------------------------------------
+// Modo infinito: oleadas
+// ---------------------------------------------------------------------------
+
+// Hace aparecer un monstruo nuevo en el espacio m: lejos del héroe, en una casilla libre y ya en
+// alerta (viene a por el jugador). Devuelve 0 si no encontró dónde ponerlo (se reintenta después).
+static int aparecer_monstruo(DatosJuego *juego, Monstruo *m) {
+    if (juego->hero_count == 0) return 0;
+
+    Heroe *jugador = &juego->heroes[0];
+    pthread_mutex_lock(&jugador->mutex);
+    int jx = jugador->current_x;
+    int jy = jugador->current_y;
+    pthread_mutex_unlock(&jugador->mutex);
+
+    unsigned int *rng = &juego->rng_estado;
+    int w = juego->grid_width;
+    int h = juego->grid_height;
+
+    int dist_min = OLEADA_DISTANCIA;
+    int x = 0, y = 0;
+    int encontrada = 0;
+    for (int intento = 0; intento < 300 && !encontrada; intento++) {
+        if (intento > 0 && intento % 60 == 0 && dist_min > 2) dist_min--;
+        x = rng_rango(rng, 0, w - 1);
+        y = rng_rango(rng, 0, h - 1);
+        if (calcular_distancia_manhattan(x, y, jx, jy) < dist_min) continue;
+
+        // Si el mutex de la casilla está libre, nadie está ahí
+        int idx = get_grid_index(x, y, w);
+        if (pthread_mutex_trylock(&juego->grid_mutexes[idx]) != 0) continue;
+        pthread_mutex_unlock(&juego->grid_mutexes[idx]);
+        encontrada = 1;
+    }
+    if (!encontrada) return 0;
+
+    // Cada oleada trae monstruos un poco más fuertes, y que dan más puntos
+    int n = juego->oleada - 1;
+    int pct_vida = MODOS[MODO_INFINITO].pct_vida + 8 * n;
+    int pct_dano = MODOS[MODO_INFINITO].pct_dano + 5 * n;
+    int pct_puntos = MODOS[MODO_INFINITO].mult_puntos * (100 + 10 * n);
+
+    pthread_mutex_lock(&m->mutex);
+    sortear_monstruo(m, rng, pct_vida, pct_dano, pct_puntos);
+    m->current_x = x;
+    m->current_y = y;
+    m->start_coords.x = x;
+    m->start_coords.y = y;
+    m->is_alive = 1;
+    m->estado = ALERTA;
+    m->fx_frames = 0;
+    pthread_mutex_unlock(&m->mutex);
+    escribir_flag(&m->terminado, 0);
+
+    ThreadData *data = (ThreadData*)malloc(sizeof(ThreadData));
+    data->juego = juego;
+    data->entity_id = (int)(m - juego->monstruos);
+    if (pthread_create(&m->thread, NULL, thread_monstruo, data) != 0) {
+        fprintf(stderr, "Error al crear el hilo del MONSTRUO %d\n", m->id);
+        free(data);
+        pthread_mutex_lock(&m->mutex);
+        m->is_alive = 0;
+        m->estado = MUERTO;
+        pthread_mutex_unlock(&m->mutex);
+        return 0;
+    }
+    m->hilo_activo = 1;
+    return 1;
+}
+
+// Se llama desde el hilo principal en cada cuadro del modo infinito:
+// recoge los hilos que ya terminaron, abre una oleada nueva cuando no queda nadie y
+// hace aparecer los monstruos pendientes.
+static void actualizar_oleadas(DatosJuego *juego) {
+    for (int i = 0; i < juego->monster_count; i++) {
+        Monstruo *m = &juego->monstruos[i];
+        if (m->hilo_activo && leer_flag(&m->terminado)) {
+            pthread_join(m->thread, NULL);
+            m->hilo_activo = 0;
+        }
+    }
+
+    if (juego->por_aparecer == 0 && contar_monstruos_vivos(juego) == 0) {
+        juego->oleada++;
+        int n = OLEADA_BASE + OLEADA_CRECE * (juego->oleada - 1);
+        if (n > OLEADA_MAX) n = OLEADA_MAX;
+        int tope = juego->grid_width * juego->grid_height / ALEATORIO_TOPE_DENSIDAD;   // que quepan en el mapa
+        if (tope < 1) tope = 1;
+        if (n > tope) n = tope;
+        juego->por_aparecer = n;
+
+        if (juego->oleada > 1 && juego->hero_count > 0) {
+            Heroe *jugador = &juego->heroes[0];
+            pthread_mutex_lock(&jugador->mutex);
+            if (jugador->estado != DEAD) {
+                jugador->hp += OLEADA_CURA;
+                if (jugador->hp > jugador->max_hp) jugador->hp = jugador->max_hp;
+            }
+            pthread_mutex_unlock(&jugador->mutex);
+        }
+        print_safe(&juego->print_mutex, "\n=== OLEADA %d: %d monstruos ===\n", juego->oleada, n);
+    }
+
+    // Solo se usan espacios libres: sin hilo pendiente de unir y sin monstruo vivo
+    for (int i = 0; i < juego->monster_count && juego->por_aparecer > 0; i++) {
+        Monstruo *m = &juego->monstruos[i];
+        if (m->hilo_activo) continue;
+        if (aparecer_monstruo(juego, m)) {
+            juego->por_aparecer--;
+        } else {
+            break;   // no hubo dónde ponerlo; se reintenta en el próximo cuadro
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1881,6 +2219,7 @@ int evaluar_fin(DatosJuego *juego) {
         pthread_mutex_unlock(&jugador->mutex);
 
         if (!jugador_vivo) return DERROTA;
+        if (juego->modo == MODO_INFINITO) return EN_CURSO;   // el modo infinito no se gana, se sobrevive
         if (monstruos_vivos == 0) return VICTORIA;
         return EN_CURSO;
     }
@@ -1898,8 +2237,13 @@ void unir_threads(DatosJuego *juego) {
     for (int i = 0; i < juego->heroes_creados; i++) {
         pthread_join(juego->heroes[i].thread, NULL);
     }
-    for (int i = 0; i < juego->monstruos_creados; i++) {
-        pthread_join(juego->monstruos[i].thread, NULL);
+    // En el modo infinito los hilos de monstruos se crean a lo largo de la partida:
+    // se une cada uno que siga activo, esté en el espacio que esté
+    for (int i = 0; i < juego->monster_count; i++) {
+        if (juego->monstruos[i].hilo_activo) {
+            pthread_join(juego->monstruos[i].thread, NULL);
+            juego->monstruos[i].hilo_activo = 0;
+        }
     }
     juego->heroes_creados = 0;
     juego->monstruos_creados = 0;
@@ -1924,6 +2268,7 @@ int crear_threads(DatosJuego *juego) {
     }
 
     for (int i = 0; i < juego->monster_count; i++) {
+        if (!juego->monstruos[i].is_alive) continue;   // espacio vacío (modo infinito): lo llenará una oleada
         ThreadData *data = (ThreadData*)malloc(sizeof(ThreadData));
         data->juego = juego;
         data->entity_id = i;
@@ -1934,6 +2279,7 @@ int crear_threads(DatosJuego *juego) {
             unir_threads(juego);
             return 0;
         }
+        juego->monstruos[i].hilo_activo = 1;
         juego->monstruos_creados++;
     }
 
@@ -2076,9 +2422,60 @@ static void reiniciar_entidades(DatosJuego *juego, const char *archivo_config) {
     leer_configuracion(archivo_config, juego);
 }
 
+// Récords: un archivo de texto con un número por modo (fácil, medio, difícil, infinito)
+static void cargar_records(DatosJuego *juego) {
+    FILE *f = fopen(ARCHIVO_RECORDS, "r");
+    if (f == NULL) return;   // todavía no hay récords guardados
+    for (int i = 0; i < NUM_MODOS; i++) {
+        int v;
+        if (fscanf(f, "%d", &v) != 1) break;
+        if (v > 0) juego->records[i] = v;
+    }
+    fclose(f);
+}
+
+static void guardar_records(const DatosJuego *juego) {
+    FILE *f = fopen(ARCHIVO_RECORDS, "w");
+    if (f == NULL) {
+        fprintf(stderr, "No se pudo guardar %s\n", ARCHIVO_RECORDS);
+        return;
+    }
+    for (int i = 0; i < NUM_MODOS; i++) fprintf(f, "%d\n", juego->records[i]);
+    fclose(f);
+}
+
+// Se llama una vez al terminar la partida (los hilos ya están detenidos):
+// calcula el bonus por vida restante y actualiza el récord del modo.
+static void cerrar_puntaje(DatosJuego *juego) {
+    juego->bonus = 0;
+    juego->nuevo_record = 0;
+    if (juego->modo_demo || juego->modo < 0 || juego->hero_count == 0) return;
+
+    if (juego->resultado == VICTORIA) {
+        juego->bonus = juego->heroes[0].hp * BONUS_POR_VIDA * MODOS[juego->modo].mult_puntos;
+    }
+
+    int total = juego->puntaje + juego->bonus;
+    if (total > juego->records[juego->modo]) {
+        juego->records[juego->modo] = total;
+        juego->nuevo_record = 1;
+        guardar_records(juego);
+    }
+    print_safe(&juego->print_mutex, "Puntaje: %d + bonus %d = %d (récord: %d)\n",
+               juego->puntaje, juego->bonus, total, juego->records[juego->modo]);
+}
+
 // Pasa a la pantalla de juego y lanza los hilos. Devuelve 0 si falló.
 static int comenzar_partida(DatosJuego *juego) {
+    juego->puntaje = 0;
+    juego->bajas = 0;
+    juego->bonus = 0;
+    juego->nuevo_record = 0;
+    juego->oleada = 0;
+    juego->por_aparecer = 0;
+
     printf("=== INICIANDO SIMULACIÓN ===\n");
+    if (juego->modo >= 0) printf("Modo: %s\n", MODOS[juego->modo].nombre);
     printf("Grid: %dx%d\n", juego->grid_width, juego->grid_height);
     printf("Héroes: %d (Azul)\n", juego->hero_count);
     printf("Monstruos: %d (Rojo)\n\n", juego->monster_count);
@@ -2087,7 +2484,13 @@ static int comenzar_partida(DatosJuego *juego) {
 
     juego->ticks_inicio = SDL_GetTicks();
     juego->pantalla = PANTALLA_JUEGO;
-    SDL_SetWindowTitle(juego->window, "Script-Fury");
+    if (juego->modo >= 0) {
+        char titulo[96];
+        snprintf(titulo, sizeof(titulo), "Script-Fury - %s", MODOS[juego->modo].nombre);
+        SDL_SetWindowTitle(juego->window, titulo);
+    } else {
+        SDL_SetWindowTitle(juego->window, "Script-Fury");
+    }
     return 1;
 }
 
@@ -2095,10 +2498,14 @@ int main(int argc, char *argv[]) {
     const char *archivo_config = NULL;
     int auto_cerrar = 0;   // --auto: salta el menú y cierra sola 2 s después de terminar la partida
     int modo_demo = 0;     // --demo: los héroes siguen su camino solos, sin jugador
+    int modo_inicial = MODO_CONFIG;   // --modo N: con --auto, juega directo en ese modo (0 a 3)
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--auto") == 0) {
             auto_cerrar = 1;
+        } else if (strcmp(argv[i], "--modo") == 0 && i + 1 < argc) {
+            modo_inicial = atoi(argv[++i]);
+            if (modo_inicial < 0 || modo_inicial >= NUM_MODOS) modo_inicial = MODO_CONFIG;
         } else if (strcmp(argv[i], "--demo") == 0) {
             modo_demo = 1;
         } else if (archivo_config == NULL && argv[i][0] != '-') {
@@ -2110,8 +2517,9 @@ int main(int argc, char *argv[]) {
     }
 
     if (archivo_config == NULL) {
-        fprintf(stderr, "Uso: %s <archivo_configuracion> [--demo] [--auto]\n", argv[0]);
+        fprintf(stderr, "Uso: %s <archivo_configuracion> [--demo] [--auto] [--modo 0-3]\n", argv[0]);
         fprintf(stderr, "  --demo  los héroes siguen su camino solos (sin controlar a ninguno)\n");
+        fprintf(stderr, "  --modo  0 fácil, 1 medio, 2 difícil, 3 infinito (con --auto; sin esto se usan los monstruos del archivo)\n");
         fprintf(stderr, "  --auto  salta el menú y cierra la ventana sola 2 s después de terminar la partida\n");
         return EXIT_FAILURE;
     }
@@ -2119,6 +2527,8 @@ int main(int argc, char *argv[]) {
     DatosJuego juego;
     memset(&juego, 0, sizeof(juego));
     juego.modo_demo = modo_demo;
+    juego.modo = modo_demo ? MODO_CONFIG : modo_inicial;   // (memset deja 0 = FACIL, por eso se pone aquí)
+    juego.rng_estado = 1;
     pthread_mutex_init(&juego.print_mutex, NULL);
     pthread_mutex_init(&juego.render_mutex, NULL);
 
@@ -2129,6 +2539,8 @@ int main(int argc, char *argv[]) {
         liberar_juego(&juego);
         return EXIT_FAILURE;
     }
+
+    cargar_records(&juego);
 
     // Se parte en el menú; con --auto se salta directo a la partida
     juego.pantalla = PANTALLA_MENU;
@@ -2142,7 +2554,8 @@ int main(int argc, char *argv[]) {
     Uint32 tick_fin = 0;
     int ultima_dir = 0;
     while (juego.running) {
-        int iniciar = 0;       // JUGAR en el menú
+        int iniciar = 0;       // JUGAR en el menú (abre la pantalla de modos)
+        int elegir_modo = 0;   // ENTER o clic sobre un modo
         int reiniciar = 0;     // R al terminar la partida
         int volver_menu = 0;   // M al terminar la partida
 
@@ -2162,6 +2575,37 @@ int main(int argc, char *argv[]) {
                         juego.running = 0;
                     } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) {
                         iniciar = 1;
+                    }
+                }
+                continue;
+            }
+
+            if (juego.pantalla == PANTALLA_MODOS) {
+                if (event.type == SDL_MOUSEMOTION) {
+                    for (int i = 0; i < NUM_MODOS; i++) {
+                        SDL_Rect caja = rect_modo(i);
+                        if (punto_en_rect(&caja, event.motion.x, event.motion.y)) juego.seleccion_modo = i;
+                    }
+                }
+                if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT) {
+                    for (int i = 0; i < NUM_MODOS; i++) {
+                        SDL_Rect caja = rect_modo(i);
+                        if (punto_en_rect(&caja, event.button.x, event.button.y)) {
+                            juego.seleccion_modo = i;
+                            elegir_modo = 1;
+                        }
+                    }
+                }
+                if (event.type == SDL_KEYDOWN && !event.key.repeat) {
+                    SDL_Keycode k = event.key.keysym.sym;
+                    if (k == SDLK_ESCAPE) {
+                        juego.pantalla = PANTALLA_MENU;
+                    } else if (k == SDLK_UP || k == SDLK_w) {
+                        juego.seleccion_modo = (juego.seleccion_modo + NUM_MODOS - 1) % NUM_MODOS;
+                    } else if (k == SDLK_DOWN || k == SDLK_s) {
+                        juego.seleccion_modo = (juego.seleccion_modo + 1) % NUM_MODOS;
+                    } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) {
+                        elegir_modo = 1;
                     }
                 }
                 continue;
@@ -2190,6 +2634,13 @@ int main(int argc, char *argv[]) {
         }
 
         if (iniciar && juego.running) {
+            juego.pantalla = PANTALLA_MODOS;
+        }
+
+        if (elegir_modo && juego.running) {
+            // Se recarga el mapa con el modo elegido (cantidad de monstruos y fuerza)
+            juego.modo = juego.seleccion_modo;
+            reiniciar_entidades(&juego, archivo_config);
             ultima_dir = 0;
             if (!comenzar_partida(&juego)) {
                 liberar_juego(&juego);
@@ -2215,6 +2666,7 @@ int main(int argc, char *argv[]) {
 
         if (juego.pantalla == PANTALLA_JUEGO && juego.resultado == EN_CURSO) {
             actualizar_input_jugador(&juego, &ultima_dir);
+            if (juego.modo == MODO_INFINITO) actualizar_oleadas(&juego);
 
             int resultado = evaluar_fin(&juego);
             if (resultado != EN_CURSO) {
@@ -2226,6 +2678,7 @@ int main(int argc, char *argv[]) {
                 } else if (resultado == DERROTA) {
                     mensaje = modo_demo ? "DERROTA: todos los héroes murieron"
                                         : "DERROTA: tu héroe murió";
+                    if (juego.modo == MODO_INFINITO) mensaje = "FIN DEL JUEGO: tu héroe murió";
                     titulo = "Script-Fury - DERROTA";
                 } else {
                     mensaje = "Los héroes llegaron a su destino y ningún monstruo los persigue";
@@ -2239,6 +2692,7 @@ int main(int argc, char *argv[]) {
                 juego.ticks_fin = SDL_GetTicks();
                 escribir_flag(&juego.detener, 1);
                 unir_threads(&juego);
+                cerrar_puntaje(&juego);
                 tick_fin = SDL_GetTicks();
             }
         }
