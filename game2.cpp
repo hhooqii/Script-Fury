@@ -82,6 +82,18 @@
 #define BONUS_POR_VIDA 5       // al ganar: puntos por cada punto de vida que le quede al héroe
 #define ARCHIVO_RECORDS "records.txt"
 
+// Inventario: 4 ranuras que se usan con las teclas Q, W, E y R
+#define INV_RANURAS 4
+#define ITEM_NINGUNO 0
+#define ITEM_POCION_VIDA 1
+#define ITEM_POCION_FUERZA 2
+#define NUM_ITEMS 3                // incluye ITEM_NINGUNO
+#define POCION_VIDA_CURA 40        // vida que devuelve la poción de vida
+#define FUERZA_DURACION_MS 10000   // cuánto dura la poción de fuerza
+#define FUERZA_MULT 2              // la poción de fuerza multiplica el daño del jugador por esto
+#define PROB_POCION_VIDA 65        // % de que el premio de una oleada sea poción de vida (el resto, fuerza)
+#define AVISO_MS 3500              // cuánto dura en pantalla un mensaje de inventario
+
 typedef struct {
     const char *nombre;
     const char *detalle;
@@ -97,6 +109,19 @@ static const ConfigModo MODOS[NUM_MODOS] = {
     {"DIFICIL",  "16 MONSTRUOS",           16, 120, 110, 3},
     {"INFINITO", "OLEADAS SIN FIN",        0,  100, 100, 2},
 };
+
+typedef struct {
+    const char *nombre;
+    Uint8 r, g, b;       // color del marco de la ranura
+} ConfigItem;
+
+static const ConfigItem ITEMS[NUM_ITEMS] = {
+    {"",                 0,   0,   0},
+    {"POCION DE VIDA",   225, 60,  75},
+    {"POCION DE FUERZA", 240, 170, 40},
+};
+
+static const char TECLAS_INVENTARIO[INV_RANURAS] = {'Q', 'W', 'E', 'R'};
 
 typedef struct {
     int x;
@@ -121,6 +146,7 @@ typedef struct {
     int input_atacar;              // 1 mientras se mantiene apretado el botón de ataque
     int input_tap_atacar;          // 1 si se apretó el botón de ataque (aunque ya lo hayan soltado)
     int input_tap_dir;             // última dirección apretada (1..4), 0 si ya se atendió
+    Uint32 fuerza_hasta;           // SDL_GetTicks() hasta el que dura la poción de fuerza (0 = sin efecto)
     // Efecto visual del último ataque
     int fx_frames, fx_x, fx_y;
     pthread_t thread;
@@ -174,6 +200,9 @@ typedef struct {
     unsigned int rng_estado;       // generador de números aleatorios de la partida
     int records[NUM_MODOS];        // mejor puntaje de cada modo
     int nuevo_record;              // 1 si esta partida batió el récord de su modo
+    int inventario[INV_RANURAS];   // ITEM_* de cada ranura (Q, W, E, R); solo lo toca el hilo principal
+    char aviso[64];                // mensaje temporal del inventario (también solo hilo principal)
+    Uint32 aviso_hasta;            // SDL_GetTicks() hasta el que se muestra
     Uint32 ticks_inicio;
     Uint32 ticks_fin;
 
@@ -183,6 +212,8 @@ typedef struct {
     SDL_Texture *heroe_texture;
     SDL_Texture *slime_texture;
     SDL_Texture *esqueleto_texture;
+    SDL_Texture *pocion_vida_texture;
+    SDL_Texture *pocion_fuerza_texture;
     int cell_size;
     int running;                   // lo usa solo el hilo principal (loop de ventana)
     pthread_mutex_t render_mutex;
@@ -222,6 +253,12 @@ static int leer_flag(const int *p) {
 
 static void escribir_flag(int *p, int v) {
     __atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
+// 1 mientras dure la poción de fuerza del héroe (la escribe el hilo principal; la leen el render y el hilo del héroe)
+static int fuerza_activa(const Heroe *h) {
+    Uint32 hasta = __atomic_load_n(&h->fuerza_hasta, __ATOMIC_ACQUIRE);
+    return hasta != 0 && (Sint32)(hasta - SDL_GetTicks()) > 0;
 }
 
 // Duerme usec microsegundos en tramos cortos.
@@ -267,6 +304,7 @@ void inicializar_heroe(Heroe *h, int id) {
     h->input_atacar = 0;
     h->input_tap_atacar = 0;
     h->input_tap_dir = 0;
+    h->fuerza_hasta = 0;
     h->fx_frames = 0;
     h->fx_x = 0;
     h->fx_y = 0;
@@ -545,6 +583,46 @@ static const ColorSprite PALETA_ESQUELETO[] = {
     {0, 0, 0, 0}
 };
 
+// Poción: el mismo frasco con dos paletas (vida = rojo, fuerza = naranja)
+static const char *SPRITE_POCION[SPRITE_SIZE] = {
+    "......kkkk......",
+    ".....kcccck.....",
+    ".....kcccck.....",
+    "......kggk......",
+    "......kggk......",
+    ".....kkkkkk.....",
+    "....kggggggk....",
+    "...kggggggggk...",
+    "..kpplpppppppk..",
+    "..kplppppppppk..",
+    "..kplppppppppk..",
+    "..kpppppppdddk..",
+    "..kpppppppdddk..",
+    "...kppppppddk...",
+    "....kpppppdk....",
+    ".....kkkkkk.....",
+};
+
+static const ColorSprite PALETA_POCION_VIDA[] = {
+    {'k', 70, 20, 30},     // contorno
+    {'c', 150, 100, 60},   // corcho
+    {'g', 190, 215, 230},  // vidrio
+    {'p', 225, 50, 65},    // líquido
+    {'l', 255, 170, 170},  // brillo
+    {'d', 160, 25, 45},    // sombra
+    {0, 0, 0, 0}
+};
+
+static const ColorSprite PALETA_POCION_FUERZA[] = {
+    {'k', 80, 50, 10},
+    {'c', 150, 100, 60},
+    {'g', 190, 215, 230},
+    {'p', 240, 170, 40},
+    {'l', 255, 230, 150},
+    {'d', 190, 110, 20},
+    {0, 0, 0, 0}
+};
+
 // Convierte un sprite de letras en una textura (devuelve NULL si falla)
 static SDL_Texture *crear_textura_sprite(SDL_Renderer *renderer, const char *const *filas,
                                          const ColorSprite *paleta) {
@@ -693,10 +771,14 @@ void dibujar_heroe(DatosJuego *juego, Heroe *h, int es_jugador) {
     }
 
     // El héroe que controla el jugador lleva un marco celeste
+    // (naranja mientras dura la poción de fuerza)
     if (es_jugador) {
         SDL_Rect marco = {px + 1, py + 1, cs - 2, cs - 2};
-        SDL_SetRenderDrawColor(juego->renderer, 0, 255, 255, 255);
+        if (fuerza_activa(h)) SDL_SetRenderDrawColor(juego->renderer, 255, 170, 40, 255);
+        else SDL_SetRenderDrawColor(juego->renderer, 0, 255, 255, 255);
         SDL_RenderDrawRect(juego->renderer, &marco);
+        SDL_Rect marco2 = {px + 2, py + 2, cs - 4, cs - 4};
+        if (fuerza_activa(h)) SDL_RenderDrawRect(juego->renderer, &marco2);
     }
 
     dibujar_barra_hp(juego, px, py, hp, max_hp);
@@ -735,6 +817,52 @@ void dibujar_monstruo(DatosJuego *juego, Monstruo *m) {
 
     if (fx_frames > 0) {
         dibujar_linea_ataque(juego, x, y, fx_x, fx_y, 255, 130, 40);
+    }
+}
+
+// Las 4 ranuras del inventario (abajo a la derecha), con su tecla y el objeto que guardan
+static void dibujar_inventario(DatosJuego *juego) {
+    SDL_Renderer *r = juego->renderer;
+    const int lado = 44;
+    const int sep = 8;
+    int total = INV_RANURAS * lado + (INV_RANURAS - 1) * sep;
+    int x0 = WINDOW_WIDTH - OFFSET_X - total;
+    int y0 = WINDOW_HEIGHT - lado - 4;
+
+    for (int i = 0; i < INV_RANURAS; i++) {
+        int item = juego->inventario[i];
+        SDL_Rect caja = {x0 + i * (lado + sep), y0, lado, lado};
+
+        SDL_SetRenderDrawColor(r, 26, 26, 42, 255);
+        SDL_RenderFillRect(r, &caja);
+        if (item != ITEM_NINGUNO) SDL_SetRenderDrawColor(r, ITEMS[item].r, ITEMS[item].g, ITEMS[item].b, 255);
+        else SDL_SetRenderDrawColor(r, 70, 70, 95, 255);
+        SDL_RenderDrawRect(r, &caja);
+
+        if (item != ITEM_NINGUNO) {
+            SDL_Texture *tex = (item == ITEM_POCION_FUERZA) ? juego->pocion_fuerza_texture
+                                                           : juego->pocion_vida_texture;
+            SDL_Rect icono = {caja.x + 10, caja.y + 10, 32, 32};
+            if (tex) {
+                SDL_RenderCopy(r, tex, NULL, &icono);
+            } else {
+                SDL_SetRenderDrawColor(r, ITEMS[item].r, ITEMS[item].g, ITEMS[item].b, 255);
+                SDL_RenderFillRect(r, &icono);
+            }
+        }
+
+        char tecla[2] = {TECLAS_INVENTARIO[i], '\0'};
+        Uint8 gris = (item != ITEM_NINGUNO) ? 235 : 110;
+        dibujar_texto(r, caja.x + 4, caja.y + 4, 2, gris, gris, gris, tecla);
+    }
+
+    // Poción de fuerza activa: segundos que quedan
+    if (juego->hero_count > 0 && fuerza_activa(&juego->heroes[0])) {
+        Uint32 hasta = __atomic_load_n(&juego->heroes[0].fuerza_hasta, __ATOMIC_ACQUIRE);
+        int seg = (int)(((Sint32)(hasta - SDL_GetTicks()) + 999) / 1000);
+        char texto[32];
+        snprintf(texto, sizeof(texto), "FUERZA X%d: %dS", FUERZA_MULT, seg);
+        dibujar_texto(r, x0 + total - ancho_texto(texto, 2), y0 - 20, 2, 255, 170, 40, texto);
     }
 }
 
@@ -792,14 +920,30 @@ void dibujar_hud(DatosJuego *juego) {
 
     // El modo fácil es el tutorial: una línea de ayuda extra
     if (juego->modo == MODO_FACIL && juego->resultado == EN_CURSO) {
-        dibujar_texto(r, OFFSET_X, WINDOW_HEIGHT - 58, 2, 255, 220, 120,
+        dibujar_texto(r, OFFSET_X, WINDOW_HEIGHT - 64, 2, 255, 220, 120,
                       "TUTORIAL: ACERCATE A UN MONSTRUO Y ATACA CON ESPACIO. EL AREA AMARILLA ES TU ALCANCE");
     }
 
     const char *ayuda = juego->modo_demo
         ? "MODO DEMO   ESC: SALIR"
-        : "WASD / FLECHAS: MOVER    ESPACIO: ATACAR    ESC: SALIR";
+        : "FLECHAS: MOVER   ESPACIO: ATACAR   Q W E R: OBJETOS   ESC: SALIR";
     dibujar_texto(r, OFFSET_X, WINDOW_HEIGHT - 28, 2, 140, 140, 155, ayuda);
+
+    if (!juego->modo_demo) {
+        dibujar_inventario(juego);
+
+        // Mensaje temporal (objeto nuevo, poción usada...)
+        if (juego->resultado == EN_CURSO && juego->aviso[0] != '\0'
+            && (Sint32)(juego->aviso_hasta - SDL_GetTicks()) > 0) {
+            int ancho = ancho_texto(juego->aviso, 3);
+            SDL_Rect fondo = {(WINDOW_WIDTH - ancho) / 2 - 16, 60, ancho + 32, 44};
+            SDL_SetRenderDrawColor(r, 0, 0, 0, 190);
+            SDL_RenderFillRect(r, &fondo);
+            SDL_SetRenderDrawColor(r, 255, 200, 70, 255);
+            SDL_RenderDrawRect(r, &fondo);
+            dibujar_texto_centrado(r, 60 + 12, 3, 255, 220, 120, juego->aviso);
+        }
+    }
 }
 
 // Cartel de fin de partida sobre el mapa
@@ -1121,6 +1265,13 @@ int inicializar_sdl(DatosJuego *juego) {
     juego->esqueleto_texture = crear_textura_sprite(juego->renderer, SPRITE_ESQUELETO, PALETA_ESQUELETO);
     if (!juego->slime_texture || !juego->esqueleto_texture) {
         fprintf(stderr, "Aviso: no se pudieron crear los sprites de los monstruos (%s)\n", SDL_GetError());
+    }
+
+    // Pociones del inventario (si fallan, la ranura se dibuja como un cuadrado de color)
+    juego->pocion_vida_texture = crear_textura_sprite(juego->renderer, SPRITE_POCION, PALETA_POCION_VIDA);
+    juego->pocion_fuerza_texture = crear_textura_sprite(juego->renderer, SPRITE_POCION, PALETA_POCION_FUERZA);
+    if (!juego->pocion_vida_texture || !juego->pocion_fuerza_texture) {
+        fprintf(stderr, "Aviso: no se pudieron crear los sprites de las pociones (%s)\n", SDL_GetError());
     }
 
     juego->running = 1;
@@ -1780,7 +1931,8 @@ static int jugador_atacar(DatosJuego *juego, Heroe *heroe) {
         return 0;
     }
     int hp_antes = m->hp;
-    m->hp -= heroe->attack_damage;
+    int dano = heroe->attack_damage * (fuerza_activa(heroe) ? FUERZA_MULT : 1);
+    m->hp -= dano;
     int hp_despues = m->hp > 0 ? m->hp : 0;
     int murio = 0;
     int mx = m->current_x;
@@ -2066,6 +2218,106 @@ limpiar:
 }
 
 // ---------------------------------------------------------------------------
+// Inventario (solo lo toca el hilo principal)
+// ---------------------------------------------------------------------------
+
+static void poner_aviso(DatosJuego *juego, const char *texto) {
+    snprintf(juego->aviso, sizeof(juego->aviso), "%s", texto);
+    juego->aviso_hasta = SDL_GetTicks() + AVISO_MS;
+}
+
+// Vacía el inventario al empezar una partida. El modo fácil (tutorial) parte con una poción de vida.
+static void inventario_iniciar(DatosJuego *juego) {
+    for (int i = 0; i < INV_RANURAS; i++) juego->inventario[i] = ITEM_NINGUNO;
+    juego->aviso[0] = '\0';
+    juego->aviso_hasta = 0;
+
+    if (juego->modo == MODO_FACIL && !juego->modo_demo) {
+        juego->inventario[0] = ITEM_POCION_VIDA;
+        poner_aviso(juego, "TIENES UNA POCION DE VIDA: USA LA TECLA Q");
+    }
+}
+
+// Guarda un objeto en la primera ranura libre. Devuelve 0 si el inventario está lleno.
+static int dar_objeto(DatosJuego *juego, int item) {
+    char texto[64];
+    for (int i = 0; i < INV_RANURAS; i++) {
+        if (juego->inventario[i] == ITEM_NINGUNO) {
+            juego->inventario[i] = item;
+            snprintf(texto, sizeof(texto), "OBTIENES %s: TECLA %c", ITEMS[item].nombre, TECLAS_INVENTARIO[i]);
+            poner_aviso(juego, texto);
+            print_safe(&juego->print_mutex, "[INVENTARIO] %s en la ranura %d (tecla %c)\n",
+                       ITEMS[item].nombre, i + 1, TECLAS_INVENTARIO[i]);
+            return 1;
+        }
+    }
+    poner_aviso(juego, "INVENTARIO LLENO: USA ALGUN OBJETO");
+    print_safe(&juego->print_mutex, "[INVENTARIO] Lleno: se pierde %s\n", ITEMS[item].nombre);
+    return 0;
+}
+
+// Premio al terminar una oleada: un objeto al azar
+static void dar_premio(DatosJuego *juego) {
+    int item = ((int)(rng_siguiente(&juego->rng_estado) % 100) < PROB_POCION_VIDA)
+                   ? ITEM_POCION_VIDA : ITEM_POCION_FUERZA;
+    dar_objeto(juego, item);
+}
+
+// Usa el objeto de una ranura (0 = Q, 1 = W, 2 = E, 3 = R). Si no se pudo usar, no se gasta.
+static void usar_objeto(DatosJuego *juego, int ranura) {
+    if (juego->modo_demo || juego->hero_count == 0) return;
+    if (ranura < 0 || ranura >= INV_RANURAS) return;
+
+    int item = juego->inventario[ranura];
+    if (item == ITEM_NINGUNO) return;
+
+    Heroe *h = &juego->heroes[0];
+    char texto[64];
+
+    if (item == ITEM_POCION_VIDA) {
+        pthread_mutex_lock(&h->mutex);
+        int vivo = (h->estado != DEAD);
+        int lleno = (h->hp >= h->max_hp);
+        int hp_antes = h->hp;
+        if (vivo && !lleno) {
+            h->hp += POCION_VIDA_CURA;
+            if (h->hp > h->max_hp) h->hp = h->max_hp;
+        }
+        int curado = h->hp - hp_antes;
+        pthread_mutex_unlock(&h->mutex);
+
+        if (!vivo) return;
+        if (lleno) {
+            poner_aviso(juego, "VIDA COMPLETA: NO SE GASTA LA POCION");
+            return;
+        }
+        snprintf(texto, sizeof(texto), "POCION DE VIDA: +%d", curado);
+    } else if (item == ITEM_POCION_FUERZA) {
+        // Si ya estaba activa, la duración se renueva (no se suma)
+        __atomic_store_n(&h->fuerza_hasta, SDL_GetTicks() + FUERZA_DURACION_MS, __ATOMIC_RELEASE);
+        snprintf(texto, sizeof(texto), "FUERZA X%d POR %d SEGUNDOS", FUERZA_MULT, FUERZA_DURACION_MS / 1000);
+    } else {
+        return;
+    }
+
+    juego->inventario[ranura] = ITEM_NINGUNO;
+    poner_aviso(juego, texto);
+    print_safe(&juego->print_mutex, "[INVENTARIO] Usas %s (tecla %c)\n",
+               ITEMS[item].nombre, TECLAS_INVENTARIO[ranura]);
+}
+
+// Teclas Q, W, E, R -> ranura 0..3 (-1 si no es ninguna)
+static int ranura_de_scancode(SDL_Scancode sc) {
+    switch (sc) {
+        case SDL_SCANCODE_Q: return 0;
+        case SDL_SCANCODE_W: return 1;
+        case SDL_SCANCODE_E: return 2;
+        case SDL_SCANCODE_R: return 3;
+        default: return -1;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Modo infinito: oleadas
 // ---------------------------------------------------------------------------
 
@@ -2166,6 +2418,7 @@ static void actualizar_oleadas(DatosJuego *juego) {
             pthread_mutex_unlock(&jugador->mutex);
         }
         print_safe(&juego->print_mutex, "\n=== OLEADA %d: %d monstruos ===\n", juego->oleada, n);
+        if (juego->oleada > 1) dar_premio(juego);   // la oleada anterior quedó superada
     }
 
     // Solo se usan espacios libres: sin hilo pendiente de unir y sin monstruo vivo
@@ -2348,6 +2601,16 @@ void liberar_juego(DatosJuego *juego) {
         juego->esqueleto_texture = NULL;
     }
 
+    if (juego->pocion_vida_texture) {
+        SDL_DestroyTexture(juego->pocion_vida_texture);
+        juego->pocion_vida_texture = NULL;
+    }
+
+    if (juego->pocion_fuerza_texture) {
+        SDL_DestroyTexture(juego->pocion_fuerza_texture);
+        juego->pocion_fuerza_texture = NULL;
+    }
+
     if (juego->renderer) {
         SDL_DestroyRenderer(juego->renderer);
         juego->renderer = NULL;
@@ -2367,23 +2630,24 @@ void liberar_juego(DatosJuego *juego) {
 // Teclado
 // ---------------------------------------------------------------------------
 
-// Direcciones: 1 arriba, 2 abajo, 3 izquierda, 4 derecha (0 = ninguna)
+// Direcciones: 1 arriba, 2 abajo, 3 izquierda, 4 derecha (0 = ninguna).
+// Solo las flechas: Q, W, E y R son del inventario.
 static int dir_de_scancode(SDL_Scancode sc) {
     switch (sc) {
-        case SDL_SCANCODE_UP:    case SDL_SCANCODE_W: return 1;
-        case SDL_SCANCODE_DOWN:  case SDL_SCANCODE_S: return 2;
-        case SDL_SCANCODE_LEFT:  case SDL_SCANCODE_A: return 3;
-        case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D: return 4;
+        case SDL_SCANCODE_UP:    return 1;
+        case SDL_SCANCODE_DOWN:  return 2;
+        case SDL_SCANCODE_LEFT:  return 3;
+        case SDL_SCANCODE_RIGHT: return 4;
         default: return 0;
     }
 }
 
 static int dir_presionada(const Uint8 *k, int dir) {
     switch (dir) {
-        case 1: return k[SDL_SCANCODE_UP] || k[SDL_SCANCODE_W];
-        case 2: return k[SDL_SCANCODE_DOWN] || k[SDL_SCANCODE_S];
-        case 3: return k[SDL_SCANCODE_LEFT] || k[SDL_SCANCODE_A];
-        case 4: return k[SDL_SCANCODE_RIGHT] || k[SDL_SCANCODE_D];
+        case 1: return k[SDL_SCANCODE_UP];
+        case 2: return k[SDL_SCANCODE_DOWN];
+        case 3: return k[SDL_SCANCODE_LEFT];
+        case 4: return k[SDL_SCANCODE_RIGHT];
         default: return 0;
     }
 }
@@ -2473,6 +2737,7 @@ static int comenzar_partida(DatosJuego *juego) {
     juego->nuevo_record = 0;
     juego->oleada = 0;
     juego->por_aparecer = 0;
+    inventario_iniciar(juego);
 
     printf("=== INICIANDO SIMULACIÓN ===\n");
     if (juego->modo >= 0) printf("Modo: %s\n", MODOS[juego->modo].nombre);
@@ -2625,6 +2890,8 @@ int main(int argc, char *argv[]) {
                     Heroe *jugador = &juego.heroes[0];
                     if (sc == SDL_SCANCODE_SPACE) {
                         escribir_flag(&jugador->input_tap_atacar, 1);
+                    } else if (ranura_de_scancode(sc) >= 0) {
+                        if (juego.resultado == EN_CURSO) usar_objeto(&juego, ranura_de_scancode(sc));
                     } else if (dir_de_scancode(sc) != 0) {
                         ultima_dir = dir_de_scancode(sc);
                         escribir_flag(&jugador->input_tap_dir, ultima_dir);
